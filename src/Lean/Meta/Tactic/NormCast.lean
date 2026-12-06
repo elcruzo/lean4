@@ -157,11 +157,11 @@ builtin_initialize registerBuiltinAttribute {
   add := fun decl stx kind => MetaM.run' do
     let `(attr| norm_cast $[$label:normCastLabel]? $[$prio]?) := stx | unreachable!
     let prio := (prio.bind (·.1.isNatLit?)).getD (eval_prio default)
-    match label.bind (·.1.isStrLit?) with
-    | "elim" => addElim decl kind prio
-    | "move" => addMove decl kind prio
-    | "squash" => addSquash decl kind prio
-    | none => addInfer decl kind prio
+    let some label := label | addInfer decl kind prio
+    match label with
+    | `(Lean.Parser.Attr.normCastLabel| elim) => addElim decl kind prio
+    | `(Lean.Parser.Attr.normCastLabel| move) => addMove decl kind prio
+    | `(Lean.Parser.Attr.normCastLabel| squash) => addSquash decl kind prio
     | _ => unreachable!
 }
 
