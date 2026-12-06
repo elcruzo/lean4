@@ -284,9 +284,15 @@ def withExtN [Monad m] [MonadLiftT TermElabM m] [MonadExcept Exception m]
   | depth+1 => do
     if failIfUnchanged then
       withExt1 g pats fun g pats => withExtN g pats k depth (failIfUnchanged := false)
-    else try
-      withExt1 g pats fun g pats => withExtN g pats k depth (failIfUnchanged := false)
-    catch _ => k g pats
+    else
+      -- `withExt1` may assign `g` before it fails (e.g. when `rintro` rejects a pattern),
+      -- so roll back before treating `g` as a goal `ext` leaves.
+      let s ← (saveState : TermElabM _)
+      try
+        withExt1 g pats fun g pats => withExtN g pats k depth (failIfUnchanged := false)
+      catch _ =>
+        (s.restore : TermElabM _)
+        k g pats
 
 /--
 Apply extensionality theorems as much as possible, using `pats` to introduce the variables
