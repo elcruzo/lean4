@@ -201,7 +201,10 @@ def derive (e : Expr) (config : NormCastConfig := {}) : MetaM Simp.Result := do
     let ctx ← Simp.mkContext config (congrTheorems := congrTheorems)
     r.mkEqTrans (← Simp.main r.expr ctx (methods := { post })).1
 
+  -- `Int.reduceNegSucc` turns `Int.negSucc 36` back into `-37`: libraries use `Int.negSucc` as the
+  -- normal form for `-↑(n + 1)` when moving casts up, and numerals reach it as `Int.negSucc lit`.
   let simprocs ← ({} : Simp.SimprocsArray).add `reduceCtorEq false
+  let simprocs ← simprocs.add ``Int.reduceNegSucc false
 
   -- step 3: casts are squashed
   let r ← withTrace "squashing" do
