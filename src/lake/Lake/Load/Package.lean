@@ -49,7 +49,7 @@ public def mkPackage
     wsIdx, baseName, keyName, origName, config
     dir, relDir, configFile, relConfigFile, relManifestFile
     scope, remoteUrl
-    depConfigs, cacheServices
+    depConfigs := depConfigs.map (·.withGitRev), cacheServices
     targetDecls, targetDeclMap, defaultTargets
     scripts, defaultScripts
     testDriver, lintDriver

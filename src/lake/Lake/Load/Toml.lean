@@ -305,6 +305,19 @@ public protected def InputVer.decodeToml (v : Value) : EDecodeM InputVer := do
 
 public instance : DecodeToml InputVer := ⟨InputVer.decodeToml⟩
 
+/-- Appends `hint` to the message of every error `x` reports. -/
+def withDecodeHint (hint : String) (x : EDecodeM α) : EDecodeM α := fun es =>
+  let iniSize := es.size
+  let addHint (es : Array DecodeError) := es.mapIdx fun i e =>
+    if iniSize ≤ i then {e with msg := e.msg ++ hint} else e
+  match x es with
+  | .ok a es => .ok a (addHint es)
+  | .error e es => .error e (addHint es)
+
+def gitVersionHint : String :=
+  "\n  `version` is a version range resolved through Reservoir; \
+  to check out a tag, branch, or commit of a `git` dependency, use `rev` instead"
+
 public protected def Dependency.decodeToml (t : Table) (ref := Syntax.missing) : EDecodeM Dependency := ensureDecode do
   let name ← stringToLegalOrSimpleName <$> t.tryDecode `name ref
   let rev? ← t.tryDecode? `rev
@@ -315,21 +328,93 @@ public protected def Dependency.decodeToml (t : Table) (ref := Syntax.missing) :
       match g with
       | .string _ url => ensureDecode do
         return some <| .git url rev? (← t.tryDecode? `subDir)
-      | .table ref t => ensureDecode do
-        return some <| .git (← t.tryDecode `url ref) rev? (← t.tryDecode? `subDir)
+      | .table ref g => ensureDecode do
+        let rev? := (← g.tryDecode? `rev) <|> rev?
+        return some <| .git (← g.tryDecode `url ref) rev? (← g.tryDecode? `subDir)
       | _ => throwDecodeErrorAt g.ref "expected string or table"
     else
       t.decode? `source
   let scope ← t.tryDecodeD `scope ""
   let version : InputVer ← tryDecode do
     if let some val := t.find? `version then
-      decodeToml val
+      if src? matches some (.git ..) then
+        withDecodeHint gitVersionHint (decodeToml val)
+      else
+        decodeToml val
     else if let some rev := rev? then
       return .git rev
     else
       return .none
   let opts ← t.tryDecodeD `options {}
   return {name, scope, version, src?, opts}
+
+/-! ### Ignored `require` Keys -/
+
+/-- The keys of a `[[require]]` table that `Dependency.decodeToml` reads. -/
+def dependencyKeys : Array Name :=
+  #[`name, `scope, `version, `rev, `path, `copy, `git, `subDir, `source, `options]
+
+/-- The keys of a `git = {...}` table that `Dependency.decodeToml` reads. -/
+def gitTableKeys : Array Name := #[`url, `rev, `subDir]
+
+/-- The keys of a `source = {...}` table that `DependencySrc.decodeToml` reads. -/
+def sourceTableKeys : Array Name := #[`type, `dir, `copy, `url, `rev, `subDir]
+
+/--
+Keys of a `[[require]]` that are only read for some kinds of source, paired with those kinds.
+The kind is the first of `path`, `git`, or `source` present (the order `Dependency.decodeToml`
+checks them in), or `reservoir` if there is none.
+-/
+def sourceSpecificKeys : Array (Name × Array Name) := #[
+  (`copy, #[`path]),
+  (`subDir, #[`git]),
+  (`rev, #[`git, `source, `reservoir]),
+  (`version, #[`git, `source, `reservoir])
+]
+
+/-- Warnings for keys in `t` that are not in `known` (and are thus ignored). -/
+def unknownKeyWarnings (what : String) (known : Name → Bool) (t : Table) : Array DecodeError :=
+  t.items.filterMap fun (k, v) =>
+    if known k then none else some {ref := v.ref, msg := s!"{what}: unknown key `{ppKey k}` is ignored"}
+
+def subtableWarnings (what : String) (key : Name) (known : Array Name) (t : Table) : Array DecodeError :=
+  match t.find? key with
+  | some (.table _ sub) => unknownKeyWarnings s!"{what}: {ppKey key}" known.contains sub
+  | _ => #[]
+
+def sourceKindDescr (kind : Name) : String :=
+  match kind with
+  | `path => "a `path` dependency"
+  | `git => "a `git` dependency"
+  | `source => "a dependency with a `source` table"
+  | _ => "a Reservoir dependency"
+
+/-- Warnings for source keys that `Dependency.decodeToml` silently drops. -/
+def dependencySourceWarnings (what : String) (t : Table) : Array DecodeError := Id.run do
+  let srcKeys := #[`path, `git, `source].filter t.contains
+  let kind := srcKeys[0]?.getD `reservoir
+  let mut ws := #[]
+  if h : 1 < srcKeys.size then
+    let ignored := ", ".intercalate (srcKeys.extract 1 srcKeys.size |>.map (s!"`{·}`")).toList
+    let ref := (t.find? srcKeys[1]).elim Syntax.missing (·.ref)
+    ws := ws.push {ref, msg := s!"{what}: `{srcKeys[0]}` is used as the source, so {ignored} is ignored"}
+  for (key, v) in t.items do
+    if let some (_, kinds) := sourceSpecificKeys.find? (·.1 == key) then
+      unless kinds.contains kind do
+        ws := ws.push {ref := v.ref, msg := s!"{what}: `{key}` is ignored for {sourceKindDescr kind}"}
+  return ws
+
+def dependencyWarnings (v : Value) : Array DecodeError :=
+  match v with
+  | .table _ t =>
+    let what := match t.find? `name with
+      | some (.string _ n) => s!"require `{n}`"
+      | _ => "require"
+    unknownKeyWarnings what dependencyKeys.contains t
+      ++ subtableWarnings what `git gitTableKeys t
+      ++ subtableWarnings what `source sourceTableKeys t
+      ++ dependencySourceWarnings what t
+  | _ => #[]
 
 public instance : DecodeToml Dependency := ⟨fun v => do Dependency.decodeToml (← v.decodeTable) v.ref⟩
 
@@ -520,6 +605,40 @@ where
           exeRoots
         }
 
+/-! ## Ignored Configuration Keys -/
+
+def configFieldKnown (α : Type) [ConfigTomlInfo α] (k : Name) : Bool :=
+  (ConfigTomlInfo.fieldInfos (α := α)).contains k
+
+/-- Keys of the root table that `loadTomlConfig` reads outside of `PackageConfig.decodeToml`. -/
+def packageExtraKeys : Array Name := #[
+  `name, `require, `defaultTargets, `cache_service,
+  LeanLib.keyword, LeanExe.keyword, InputFile.keyword, InputDir.keyword
+]
+
+def targetWarnings (t : Table) (kw : Name) (known : Name → Bool) : Array DecodeError := Id.run do
+  let some (.array _ vs) := t.find? kw | return #[]
+  let mut ws := #[]
+  for v in vs do
+    let .table _ tt := v | continue
+    let what := match tt.find? `name with
+      | some (.string _ n) => s!"{kw} `{n}`"
+      | _ => kw.toString
+    ws := ws ++ unknownKeyWarnings what (fun k => k == `name || known k) tt
+  return ws
+
+/-- Warnings for the keys of a TOML configuration that Lake does not read. -/
+def tomlConfigWarnings (t : Table) : Array DecodeError :=
+  let pkgKnown k := packageExtraKeys.contains k || configFieldKnown (PackageConfig .anonymous .anonymous) k
+  let ws := unknownKeyWarnings "package" pkgKnown t
+    ++ targetWarnings t LeanLib.keyword (configFieldKnown (LeanLibConfig .anonymous))
+    ++ targetWarnings t LeanExe.keyword (configFieldKnown (LeanExeConfig .anonymous))
+    ++ targetWarnings t InputFile.keyword (configFieldKnown (InputFileConfig .anonymous))
+    ++ targetWarnings t InputDir.keyword (configFieldKnown (InputDirConfig .anonymous))
+  match t.find? `require with
+  | some (.array _ vs) => vs.foldl (· ++ dependencyWarnings ·) ws
+  | _ => ws
+
 /-! ## Root Loader -/
 
 /-- Load a Lake configuration from a file written in TOML. -/
@@ -543,6 +662,11 @@ public def loadTomlConfig (cfg : LoadConfig) : LogIO LakefileConfig := do
       let depConfigs ← table.tryDecodeD `require #[]
       return {pkgDecl, depConfigs, cacheServices, targetDecls, targetDeclMap, defaultTargets}
     if errs.isEmpty then
+      -- Only the root package's author can act on these, so dependencies stay quiet.
+      if cfg.pkgIdx == 0 then
+        (tomlConfigWarnings table).forM fun {ref, msg} =>
+          let pos := ictx.fileMap.toPosition <| ref.getPos?.getD 0
+          logWarning <| mkErrorStringWithPos ictx.fileName pos msg
       return pkg
     else
       errorWithLog <| errs.forM fun {ref, msg} =>

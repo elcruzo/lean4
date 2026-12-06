@@ -126,6 +126,15 @@ namespace Dependency
 @[inline] public def fullName (dep : Dependency) : String :=
   s!"{dep.scope}/{dep.prettyName}"
 
+/--
+Uses a Git version (`@ git <rev>` in Lean, `version = "git#<rev>"` in TOML) as the revision
+of the dependency's Git source if that source does not specify one itself.
+-/
+public def withGitRev (dep : Dependency) : Dependency :=
+  match dep.version, dep.src? with
+  | .git rev, some (.git url none subDir?) => {dep with src? := some (.git url (some rev) subDir?)}
+  | _, _ => dep
+
 /-- Returns a printable string which uniquely identifies this dependency for the resolver. -/
 @[inline] public def resolverDescr (dep : Dependency) : String :=
   let name := dep.name.toString (escape := false)
