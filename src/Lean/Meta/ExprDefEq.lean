@@ -1776,6 +1776,10 @@ private def unfoldBothDefEq (fn : Name) (t s : Expr) : MetaM LBool := do
   | .app _ _,     .app _ _     =>
     if (← tryHeuristic t s) then
       return .true
+    else if t.eqvModLevels s then
+      -- `tryHeuristic` skips trivial definitions such as projection functions, and unfolding keeps
+      -- a level mismatch like `max u v` vs `max v u` in the result (issue #12102).
+      return .true
     else
       unfold t
        (unfold s (pure .undef) fun s => isDefEqRight fn t s)
@@ -2289,6 +2293,9 @@ private def isDefEqDeltaStep (t s : Expr) : MetaM DeltaStepResult := do
       -- if `f` is not a projection. The projection case generates a performance regression.
       if tInfo.name == sInfo.name then
         if t.isApp && s.isApp && (← tryHeuristic t s) then
+          return .eq
+        else if t.eqvModLevels s then
+          -- See `unfoldBothDefEq` (issue #12102).
           return .eq
         else
           unfoldBoth t s
