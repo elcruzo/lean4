@@ -6,10 +6,14 @@ Author: Leonardo de Moura
 */
 #include <vector>
 #include <memory>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include "runtime/alloc.h"
 #include "runtime/interrupt.h"
 #include "runtime/thread.h"
 #include "kernel/expr.h"
+#include "kernel/level.h"
 #include "kernel/expr_sets.h"
 #include "kernel/ptr_pair_set.h"
 #include "util/alloc.h"
@@ -110,6 +114,95 @@ public:
 
 bool is_equal(expr const & a, expr const & b) {
     return expr_eq_fn<false>()(a, b);
+}
+
+/**
+\brief Structural equality up to universe level equivalence.
+
+Two terms that differ only in how equivalent levels are written (`max u v` vs `max v u`) are
+definitionally equal, but they are neither pointer- nor structurally equal, so every fast path of
+`is_def_eq` misses on them and the checkers fall back to unfolding (issue #12102).
+Hashes include the level syntax, so unlike `expr_eq_fn` we cannot reject on a hash mismatch.
+A pair already in the cache is answered `true`: had it compared unequal, the whole call would
+already have returned `false`.
+*/
+class expr_eq_mod_levels_fn {
+    ptr_pair_set m_cache;
+    size_t m_counter = 0;
+    static bool level_eqv(level const & l1, level const & l2) {
+        return l1 == l2 || is_equivalent(l1, l2);
+    }
+    bool apply(expr const & a0, expr const & b0) {
+        expr const * pa = &a0;
+        expr const * pb = &b0;
+        while (is_mdata(*pa)) pa = &mdata_expr(*pa);
+        while (is_mdata(*pb)) pb = &mdata_expr(*pb);
+        expr const & a = *pa;
+        expr const & b = *pb;
+        if (is_eqp(a, b))          return true;
+        if (a.kind() != b.kind())  return false;
+        switch (a.kind()) {
+        case expr_kind::BVar:  return bvar_idx(a) == bvar_idx(b);
+        case expr_kind::Lit:   return lit_value(a) == lit_value(b);
+        case expr_kind::MVar:  return mvar_name(a) == mvar_name(b);
+        case expr_kind::FVar:  return fvar_name(a) == fvar_name(b);
+        case expr_kind::Sort:  return level_eqv(sort_level(a), sort_level(b));
+        case expr_kind::Const:
+            return const_name(a) == const_name(b) && compare(const_levels(a), const_levels(b), level_eqv);
+        default: break;
+        }
+        if (is_shared(a) && is_shared(b) && !m_cache.insert(a.raw(), reinterpret_cast<uintptr_t>(b.raw())))
+            return true;
+        m_counter++;
+        switch (a.kind()) {
+        case expr_kind::Proj:
+            return proj_idx(a) == proj_idx(b) && proj_sname(a) == proj_sname(b) && apply(proj_expr(a), proj_expr(b));
+        case expr_kind::App: {
+            expr const * curr_a = &a;
+            expr const * curr_b = &b;
+            while (is_app(*curr_a)) {
+                if (!is_app(*curr_b)) return false;
+                if (!apply(app_arg(*curr_a), app_arg(*curr_b))) return false;
+                curr_a = &app_fn(*curr_a);
+                curr_b = &app_fn(*curr_b);
+            }
+            return !is_app(*curr_b) && apply(*curr_a, *curr_b);
+        }
+        case expr_kind::Lambda: case expr_kind::Pi:
+            return apply(binding_domain(a), binding_domain(b)) && apply(binding_body(a), binding_body(b));
+        case expr_kind::Let:
+            return apply(let_type(a), let_type(b)) && apply(let_value(a), let_value(b)) && apply(let_body(a), let_body(b));
+        default:
+            lean_unreachable(); // LCOV_EXCL_LINE
+        }
+    }
+public:
+    ~expr_eq_mod_levels_fn() {
+        if (m_counter > 0) add_heartbeats(m_counter);
+    }
+    bool operator()(expr const & a, expr const & b) { return apply(a, b); }
+    size_t counter() const { return m_counter; }
+};
+
+/* `LEAN_EQV12102_STATS=1`: cumulative calls / `true` results / nodes visited, printed every 4096 calls (Lean exits
+   without running static destructors). Diagnostic only. */
+static std::atomic<size_t> g_eqv_calls{0}, g_eqv_true{0}, g_eqv_nodes{0};
+
+bool is_equal_mod_levels(expr const & a, expr const & b) {
+    static bool const stats = getenv("LEAN_EQV12102_STATS") != nullptr;
+    if (!stats) return expr_eq_mod_levels_fn()(a, b);
+    expr_eq_mod_levels_fn fn;
+    bool r = fn(a, b);
+    size_t n = ++g_eqv_calls;
+    if (r) g_eqv_true++;
+    g_eqv_nodes += fn.counter();
+    if ((n & 4095) == 0)
+        std::fprintf(stderr, "[eqv12102] calls=%zu true=%zu nodes=%zu\n", n, g_eqv_true.load(), g_eqv_nodes.load());
+    return r;
+}
+
+extern "C" LEAN_EXPORT uint8 lean_expr_eqv_mod_levels(b_obj_arg a, b_obj_arg b) {
+    return is_equal_mod_levels(TO_REF(expr, a), TO_REF(expr, b));
 }
 
 extern "C" LEAN_EXPORT uint8 lean_expr_eqv(b_obj_arg a, b_obj_arg b) {
