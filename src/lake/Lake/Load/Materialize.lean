@@ -165,7 +165,7 @@ def pkgNotIndexed (dep : Dependency) : String :=
     match dep.version with
     | .none => ("", "")
     | .git rev => (s!" @ {repr rev}", s!"\n    rev = {repr rev}")
-    | .ver ver => (s!" @ {repr ver.toString}", s!"\n    version = {repr ver.toString}")
+    | .ver _ => (" @ \"<tag or commit>\"", "\n    rev = \"<tag or commit>\"")
 s!"{dep.fullName}: package not found on Reservoir.
 
   If the package is on GitHub, you can add a Git source. For example:
@@ -211,6 +211,10 @@ public def Dependency.materialize
       let relPath ← mkPath wsDir relPkgsDir relSrc dep.dirName copy (update := true)
       mkDep dep.prettyName (relPath) "" (.path relSrc copy)
     | .git url inputRev? subDir? => do
+      if let (.ver ver, none) := (dep.version, inputRev?) then
+        logWarning s!"{dep.prettyName}: version range '{ver}' is only resolved for Reservoir dependencies; \
+          this Git dependency will use '{Git.upstreamBranch}'; to pin a tag, branch, or commit, \
+          use `rev = \"<rev>\"` in TOML or `from git \"<url>\" @ \"<rev>\"` in Lean"
       let repoUrl := Git.filterUrl? url |>.getD ""
       materializeGit dep.prettyName (relPkgsDir / dep.dirName) url repoUrl inputRev? subDir?
   else
