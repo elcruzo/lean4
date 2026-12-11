@@ -9,7 +9,13 @@ Author: Leonardo de Moura
 #include <limits>
 #include <climits>
 #include <cstdlib>
+#include <cstdio>
+#include <algorithm>
+#include <string>
+#include <unordered_map>
+#include <sstream>
 #include "runtime/interrupt.h"
+#include "runtime/thread.h"
 #include "runtime/sstream.h"
 #include "runtime/flet.h"
 #include "util/lbool.h"
@@ -1003,6 +1009,64 @@ optional<expr> type_checker::try_unfold_proj_app(expr const & e) {
     return none_expr();
 }
 
+/* Issue #12102 prototype switch, read once from `LEAN_KDEFEQ_12102`:
+   0 = master behaviour, 1 = port of PR #12175 (plain constants with regular hints),
+   2 = before unfolding both sides of the same definition (any hints), accept if they are
+       structurally equal up to level equivalence. */
+static int kdefeq_mode() {
+    static int const mode = [] { char const * s = getenv("LEAN_KDEFEQ_12102"); return s ? atoi(s) : 0; }();
+    return mode;
+}
+
+/* `LEAN_KDEFEQ_12102_STATS=1`: count the unfold-both steps of `lazy_delta_reduction_step` on the same
+   definition, and how many of them were between terms equal up to level equivalence. Lean exits without
+   running static destructors, so counts are kept per thread and flushed whenever a checker dies. */
+namespace {
+struct kdefeq_stats {
+    size_t m_unfold_both[3][2] = {};   // [regular, abbrev, opaque][const, app]
+    size_t m_mod_levels[3][2]  = {};
+    std::unordered_map<std::string, size_t> m_heads;
+    static bool enabled() {
+        static bool const on = getenv("LEAN_KDEFEQ_12102_STATS") != nullptr;
+        return on;
+    }
+    void record(constant_info const & d, expr const & t, expr const & s) {
+        int k = d.get_hints().is_regular() ? 0 : d.get_hints().is_abbrev() ? 1 : 2;
+        int a = is_app(t) ? 1 : 0;
+        m_unfold_both[k][a]++;
+        if (is_equal_mod_levels(t, s)) {
+            m_mod_levels[k][a]++;
+            std::ostringstream os; os << d.get_name();
+            m_heads[os.str()]++;
+        }
+    }
+    void flush() {
+        size_t tot = 0, eq = 0;
+        for (int k = 0; k < 3; k++) for (int a = 0; a < 2; a++) { tot += m_unfold_both[k][a]; eq += m_mod_levels[k][a]; }
+        if (tot == 0) return;
+        char const * kinds[3] = {"regular", "abbrev", "opaque"};
+        std::ostringstream os;
+        os << "[kdefeq12102] decl total=" << tot << " eqmodlevels=" << eq;
+        for (int k = 0; k < 3; k++) for (int a = 0; a < 2; a++)
+            if (m_unfold_both[k][a])
+                os << " " << kinds[k] << "_" << (a ? "app" : "const") << "=" << m_unfold_both[k][a] << "/" << m_mod_levels[k][a];
+        std::vector<std::pair<size_t, std::string>> v;
+        for (auto const & p : m_heads) v.emplace_back(p.second, p.first);
+        std::sort(v.rbegin(), v.rend());
+        os << " heads:";
+        for (size_t i = 0; i < v.size() && i < 8; i++) os << " " << v[i].second << "=" << v[i].first;
+        os << "\n";
+        std::fputs(os.str().c_str(), stderr);
+        *this = kdefeq_stats();
+    }
+};
+LEAN_THREAD_PTR(kdefeq_stats, g_kdefeq_stats_ptr);
+kdefeq_stats & get_kdefeq_stats() {
+    if (!g_kdefeq_stats_ptr) g_kdefeq_stats_ptr = new kdefeq_stats();
+    return *g_kdefeq_stats_ptr;
+}
+}
+
 /** \brief Perform one lazy delta-reduction step.
      Return
      - l_true if t_n and s_n are definitionally equal.
@@ -1056,7 +1120,20 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
                         cache_failure(t_n, s_n);
                     }
                 }
+            } else if (kdefeq_mode() == 1 && is_constant(t_n) && is_constant(s_n) && is_eqp(*d_t, *d_s) &&
+                       d_t->get_hints().is_regular()) {
+                if (!failed_before(t_n, s_n)) {
+                    if (is_def_eq(const_levels(t_n), const_levels(s_n)))
+                        return reduction_status::DefEqual;
+                    cache_failure(t_n, s_n);
+                }
+            } else if (kdefeq_mode() == 2 && is_eqp(*d_t, *d_s) && !failed_before(t_n, s_n)) {
+                if (is_equal_mod_levels(t_n, s_n))
+                    return reduction_status::DefEqual;
+                cache_failure(t_n, s_n);
             }
+            if (kdefeq_stats::enabled() && is_eqp(*d_t, *d_s))
+                get_kdefeq_stats().record(*d_t, t_n, s_n);
             t_n = whnf_core(*unfold_definition(t_n), false, true);
             s_n = whnf_core(*unfold_definition(s_n), false, true);
         }
@@ -1305,6 +1382,8 @@ type_checker::type_checker(environment const & env, local_ctx const & lctx, diag
 }
 
 type_checker::~type_checker() {
+    if (kdefeq_stats::enabled())
+        get_kdefeq_stats().flush();
     if (m_st_owner)
         delete m_st;
 }
