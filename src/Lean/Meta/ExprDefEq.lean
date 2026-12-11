@@ -19,6 +19,13 @@ register_builtin_option backward.isDefEq.lazyProjDelta : Bool := {
   descr    := "use lazy delta reduction when solving unification constrains of the form `(f a).i =?= (g b).i`"
 }
 
+register_builtin_option defEq.levelEqv12102 : Nat := {
+  defValue := 0
+  descr    := "issue #12102 prototype: 0 = master, 1 = port of PR #12186 (plain constants in \
+    `isDefEqDeltaStep`), 2 = before unfolding both sides of the same constant, accept if they are \
+    structurally equal up to level equivalence; 3 = only in `unfoldBothDefEq`, 4 = only in `isDefEqDeltaStep`"
+}
+
 register_builtin_option backward.isDefEq.lazyWhnfCore : Bool := {
   defValue := true
   descr    := "specifies transparency mode when normalizing constraints of the form `(f a).i =?= s`, if `true` only reducible definitions and instances are unfolded when reducing `f a`. Otherwise, the default setting is used"
@@ -1736,6 +1743,9 @@ private def unfoldBothDefEq (fn : Name) (t s : Expr) : MetaM LBool := do
   | .app _ _,     .app _ _     =>
     if (← tryHeuristic t s) then
       return .true
+    else if ((← getRecordedOption defEq.levelEqv12102) == 2 || (← getRecordedOption defEq.levelEqv12102) == 3) &&
+        t.eqvModLevels s then
+      return .true
     else
       unfold t
        (unfold s (pure .undef) fun s => isDefEqRight fn t s)
@@ -2256,6 +2266,13 @@ private def isDefEqDeltaStep (t s : Expr) : MetaM DeltaStepResult := do
         unfoldBoth t s
 where
   unfoldBoth (t s : Expr) : MetaM DeltaStepResult := do
+    let mode ← getRecordedOption defEq.levelEqv12102
+    if mode == 1 && t.isConst && s.isConst then
+      if (← isListLevelDefEqAux t.constLevels! s.constLevels!) then
+        return .eq
+    if (mode == 2 || mode == 4) && t.getAppFn.isConst && s.getAppFn.isConst &&
+        t.getAppFn.constName! == s.getAppFn.constName! && t.eqvModLevels s then
+      return .eq
     unfold t
       (unfold s (return .unknown) (k t ·))
       (fun t => unfold s (k t s) (k t ·))

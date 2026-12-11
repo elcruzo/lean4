@@ -827,6 +827,14 @@ Binder names and annotations are taken into account.
 opaque equal (a : @& Expr) (b : @& Expr) : Bool
 
 /--
+Return `true` iff `a` and `b` are structurally equal when universe levels are compared up to
+equivalence (e.g. `max u v` and `max v u`). Binder annotations and `mdata` are ignored, and
+metavariables are compared by name. This implies definitional equality.
+-/
+@[extern "lean_expr_eqv_mod_levels"]
+opaque eqvModLevels (a : @& Expr) (b : @& Expr) : Bool
+
+/--
 Budgeted version of `Expr.eqv`, ignoring binder names and annotations. Returns `.true` or `.false`
 when equality or inequality is established, and `.undef` when the budget is exhausted.
 
