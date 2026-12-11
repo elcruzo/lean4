@@ -1056,6 +1056,16 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
                         cache_failure(t_n, s_n);
                     }
                 }
+            } else if (is_eqp(*d_t, *d_s) && const_levels(get_app_fn(t_n)) != const_levels(get_app_fn(s_n)) &&
+                       !failed_before(t_n, s_n)) {
+                // Constants and abbreviations (e.g. projection functions) skip the check above. When the two
+                // sides only spell equivalent levels differently (`f.{max u v} a =?= f.{max v u} a`), the
+                // unfolded terms keep the mismatch and every structural fast path misses again (issue #12102).
+                // The walk is limited to heads whose levels differ: abbreviation steps are very frequent and
+                // almost never differ only in levels otherwise.
+                if (is_equal_mod_levels(t_n, s_n))
+                    return reduction_status::DefEqual;
+                cache_failure(t_n, s_n);
             }
             t_n = whnf_core(*unfold_definition(t_n), false, true);
             s_n = whnf_core(*unfold_definition(s_n), false, true);
